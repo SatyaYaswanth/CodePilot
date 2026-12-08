@@ -24,3 +24,19 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local configuration
+application-local.properties
+
+# Environment secrets
+.env
+
+# IntelliJ IDEA
+.idea/
+.idea_backup/
+*.iml

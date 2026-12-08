@@ -184,7 +184,7 @@ public class WorkspaceMemberService {
     }
 
     // Verify that the caller belongs to the workspace
-    private WorkspaceMember requireMembership(
+    public WorkspaceMember requireMembership(
             Long workspaceId,
             String authenticatedEmail) {
 
@@ -198,7 +198,7 @@ public class WorkspaceMemberService {
     }
 
     // Verify that the caller is OWNER or ADMIN
-    private WorkspaceMember requireManager(
+    public WorkspaceMember requireManager(
             Long workspaceId,
             String authenticatedEmail) {
 

@@ -21,47 +21,41 @@ import com.codepilot.springbootbasics.dto.PageResponse;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
-import com.codepilot.springbootbasics.entity.WorkspaceMember;
-import com.codepilot.springbootbasics.entity.WorkspaceRole;
-import com.codepilot.springbootbasics.repository.WorkspaceMemberRepository;
-import org.springframework.security.access.AccessDeniedException;
 
 @Service
 public class TaskService {
 
     private final TaskRepository taskRepository;
     private final ProjectRepository projectRepository;
+    private final WorkspaceMemberService workspaceMemberService;
     private final CodePilotUserRepository codePilotUserRepository;
-    private final WorkspaceMemberRepository workspaceMemberRepository;
 
     public TaskService(
             TaskRepository taskRepository,
             ProjectRepository projectRepository,
-            CodePilotUserRepository codePilotUserRepository,
-            WorkspaceMemberRepository workspaceMemberRepository) {
+            WorkspaceMemberService workspaceMemberService,
+            CodePilotUserRepository codePilotUserRepository) {
 
         this.taskRepository = taskRepository;
         this.projectRepository = projectRepository;
+        this.workspaceMemberService = workspaceMemberService;
         this.codePilotUserRepository = codePilotUserRepository;
-        this.workspaceMemberRepository = workspaceMemberRepository;
     }
 
     private Project getAuthorizedProject(
             Long projectId,
             String authenticatedEmail) {
 
-        CodePilotUser user = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
-
-        return projectRepository
-                .findByIdAndWorkspaceUserId(
-                        projectId, user.getId())
+        Project project = projectRepository.findById(projectId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Project not found with id: " + projectId));
+
+        workspaceMemberService.requireMembership(
+                project.getWorkspace().getId(),
+                authenticatedEmail);
+
+        return project;
     }
 
     @Transactional
@@ -72,6 +66,9 @@ public class TaskService {
 
         Project project = getAuthorizedProject(
                 projectId, authenticatedEmail);
+
+        workspaceMemberService.requireManager(
+                project.getWorkspace().getId(), authenticatedEmail);
 
         TaskStatus status = request.status() != null
                 ? request.status()
@@ -170,6 +167,9 @@ public class TaskService {
         Project project = getAuthorizedProject(
                 projectId, authenticatedEmail);
 
+        workspaceMemberService.requireManager(
+                project.getWorkspace().getId(), authenticatedEmail);
+
         Task task = taskRepository
                 .findByIdAndProject_Id(taskId, project.getId())
                 .orElseThrow(() ->
@@ -197,71 +197,37 @@ public class TaskService {
             Long assigneeId,
             String authenticatedEmail) {
 
-        // 1. Verify the project belongs to the authenticated user.
-        Project project = projectRepository.findById(projectId)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "Project not found with id: " + projectId));
+        Project project = getAuthorizedProject(
+                projectId, authenticatedEmail);
 
-        Long workspaceId = project.getWorkspace().getId();
+        workspaceMemberService.requireManager(
+                project.getWorkspace().getId(),
+                authenticatedEmail);
 
-        // 2. Find the authenticated user.
-        CodePilotUser currentUser = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
-
-        // 3. Verify OWNER or ADMIN membership.
-        WorkspaceMember currentMembership = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(
-                        workspaceId, currentUser.getId())
-                .orElseThrow(() ->
-                        new AccessDeniedException(
-                                "You are not a member of this workspace"));
-
-        WorkspaceRole role = currentMembership.getRole();
-
-        if (role != WorkspaceRole.OWNER
-                && role != WorkspaceRole.ADMIN) {
-            throw new AccessDeniedException(
-                    "Only OWNER and ADMIN can assign tasks");
-        }
-
-        // 4. Find the task inside the specified project.
         Task task = taskRepository
                 .findByIdAndProject_Id(taskId, project.getId())
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Task not found with id: " + taskId));
 
-        // 5. Clear assignment if assigneeId is null.
         if (assigneeId == null) {
             task.setAssignee(null);
             return TaskResponse.from(taskRepository.save(task));
         }
 
-        // 6. Find the target user.
         CodePilotUser assignee = codePilotUserRepository
                 .findById(assigneeId)
                 .orElseThrow(() ->
                         new UserNotFoundException(
                                 "Assignee not found with id: " + assigneeId));
 
-        // 7. Verify the target user belongs to the same workspace.
-        workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(
-                        workspaceId, assigneeId)
-                .orElseThrow(() ->
-                        new IllegalArgumentException(
-                                "Assignee must be a member of this workspace"));
+        workspaceMemberService.requireMembership(
+                project.getWorkspace().getId(),
+                assignee.getEmail());
 
-        // 8. Assign the task.
         task.setAssignee(assignee);
 
-        Task updatedTask = taskRepository.save(task);
-
-        return TaskResponse.from(updatedTask);
+        return TaskResponse.from(taskRepository.save(task));
     }
 
 
@@ -273,46 +239,19 @@ public class TaskService {
             java.time.LocalDate dueDate,
             String authenticatedEmail) {
 
-        // 1. Find the project.
-        Project project = projectRepository.findById(projectId)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "Project not found with id: " + projectId));
+        Project project = getAuthorizedProject(
+                projectId, authenticatedEmail);
 
-        // 2. Find the authenticated user.
-        CodePilotUser currentUser = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
+        workspaceMemberService.requireManager(
+                project.getWorkspace().getId(),
+                authenticatedEmail);
 
-        // 3. Verify workspace membership.
-        WorkspaceMember membership = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(
-                        project.getWorkspace().getId(),
-                        currentUser.getId())
-                .orElseThrow(() ->
-                        new AccessDeniedException(
-                                "You are not a member of this workspace"));
-
-        // 4. Only OWNER and ADMIN can update deadlines.
-        WorkspaceRole role = membership.getRole();
-
-        if (role != WorkspaceRole.OWNER
-                && role != WorkspaceRole.ADMIN) {
-            throw new AccessDeniedException(
-                    "Only OWNER and ADMIN can update task deadlines");
-        }
-
-        // 5. Find the task within the project.
         Task task = taskRepository
                 .findByIdAndProject_Id(taskId, project.getId())
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Task not found with id: " + taskId));
 
-        // 6. Update the deadline.
-        // A null value removes the existing deadline.
         task.setDueDate(dueDate);
 
         return TaskResponse.from(taskRepository.save(task));
@@ -325,36 +264,15 @@ public class TaskService {
             TaskStatus newStatus,
             String authenticatedEmail) {
 
-        // 1. Find the project.
-        Project project = projectRepository.findById(projectId)
-                .orElseThrow(() ->
-                        new ResourceNotFoundException(
-                                "Project not found with id: " + projectId));
+        Project project = getAuthorizedProject(
+                projectId, authenticatedEmail);
 
-        // 2. Find the authenticated user.
-        CodePilotUser currentUser = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
-
-        // 3. Verify workspace membership.
-        workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(
-                        project.getWorkspace().getId(),
-                        currentUser.getId())
-                .orElseThrow(() ->
-                        new AccessDeniedException(
-                                "You are not a member of this workspace"));
-
-        // 4. Find the task inside the project.
         Task task = taskRepository
                 .findByIdAndProject_Id(taskId, project.getId())
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Task not found with id: " + taskId));
 
-        // 5. Validate the requested status.
         if (newStatus == null) {
             throw new IllegalArgumentException(
                     "New task status cannot be null");
@@ -378,7 +296,6 @@ public class TaskService {
                             + currentStatus + " -> " + newStatus);
         }
 
-        // 6. Update status.
         task.setStatus(newStatus);
 
         return TaskResponse.from(taskRepository.save(task));
@@ -392,6 +309,9 @@ public class TaskService {
 
         Project project = getAuthorizedProject(
                 projectId, authenticatedEmail);
+
+        workspaceMemberService.requireManager(
+                project.getWorkspace().getId(), authenticatedEmail);
 
         Task task = taskRepository
                 .findByIdAndProject_Id(taskId, project.getId())

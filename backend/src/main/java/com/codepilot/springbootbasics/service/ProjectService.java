@@ -3,11 +3,8 @@ package com.codepilot.springbootbasics.service;
 
 import com.codepilot.springbootbasics.dto.ProjectCreateRequest;
 import com.codepilot.springbootbasics.dto.ProjectResponse;
-import com.codepilot.springbootbasics.entity.CodePilotUser;
 import com.codepilot.springbootbasics.entity.Project;
 import com.codepilot.springbootbasics.entity.Workspace;
-import com.codepilot.springbootbasics.exception.UserNotFoundException;
-import com.codepilot.springbootbasics.repository.CodePilotUserRepository;
 import com.codepilot.springbootbasics.repository.ProjectRepository;
 import com.codepilot.springbootbasics.repository.WorkspaceRepository;
 import org.springframework.stereotype.Service;
@@ -25,15 +22,17 @@ public class ProjectService {
 
     private final ProjectRepository projectRepository;
     private final WorkspaceRepository workspaceRepository;
-    private final CodePilotUserRepository codePilotUserRepository;
+    private final WorkspaceMemberService workspaceMemberService;
+
 
     public ProjectService(
             ProjectRepository projectRepository,
             WorkspaceRepository workspaceRepository,
-            CodePilotUserRepository codePilotUserRepository) {
+            WorkspaceMemberService workspaceMemberService) {
+
         this.projectRepository = projectRepository;
         this.workspaceRepository = workspaceRepository;
-        this.codePilotUserRepository = codePilotUserRepository;
+        this.workspaceMemberService = workspaceMemberService;
     }
 
     @Transactional
@@ -42,17 +41,14 @@ public class ProjectService {
             ProjectCreateRequest request,
             String authenticatedEmail) {
 
-        CodePilotUser user = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
-
         Workspace workspace = workspaceRepository
-                .findByIdAndUserId(workspaceId, user.getId())
+                .findById(workspaceId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Workspace not found with id: " + workspaceId));
+
+        workspaceMemberService.requireManager(
+                workspaceId, authenticatedEmail);
 
         Project project = new Project(
                 request.name(),
@@ -75,17 +71,15 @@ public class ProjectService {
             String sortBy,
             String direction) {
 
-        CodePilotUser user = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
 
         Workspace workspace = workspaceRepository
-                .findByIdAndUserId(workspaceId, user.getId())
+                .findById(workspaceId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Workspace not found with id: " + workspaceId));
+
+        workspaceMemberService.requireMembership(
+                workspaceId, authenticatedEmail);
 
         if (page < 0 || size < 1 || size > 100) {
             throw new IllegalArgumentException(
@@ -120,18 +114,15 @@ public class ProjectService {
             Long projectId,
             String authenticatedEmail) {
 
-        CodePilotUser user = codePilotUserRepository
-                .findByEmail(authenticatedEmail)
-                .orElseThrow(() ->
-                        new UserNotFoundException(
-                                "Authenticated user not found"));
-
         Project project = projectRepository
-                .findByIdAndWorkspaceUserId(
-                        projectId, user.getId())
+                .findById(projectId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException(
                                 "Project not found with id: " + projectId));
+
+        workspaceMemberService.requireMembership(
+                project.getWorkspace().getId(),
+                authenticatedEmail);
 
         return ProjectResponse.from(project);
     }

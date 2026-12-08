@@ -4,11 +4,7 @@ package com.codepilot.springbootbasics.service;
 import com.codepilot.springbootbasics.dto.PageResponse;
 import com.codepilot.springbootbasics.dto.TaskCreateRequest;
 import com.codepilot.springbootbasics.dto.TaskResponse;
-import com.codepilot.springbootbasics.entity.CodePilotUser;
-import com.codepilot.springbootbasics.entity.Project;
-import com.codepilot.springbootbasics.entity.Task;
-import com.codepilot.springbootbasics.entity.TaskPriority;
-import com.codepilot.springbootbasics.entity.TaskStatus;
+import com.codepilot.springbootbasics.entity.*;
 import com.codepilot.springbootbasics.exception.ResourceNotFoundException;
 import com.codepilot.springbootbasics.exception.UserNotFoundException;
 import com.codepilot.springbootbasics.repository.CodePilotUserRepository;
@@ -22,16 +18,15 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
+import org.springframework.security.access.AccessDeniedException;
 
 import java.lang.reflect.Field;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -44,54 +39,88 @@ class TaskServiceTest {
     private ProjectRepository projectRepository;
 
     @Mock
+    private WorkspaceMemberService workspaceMemberService;
+
+    @Mock
     private CodePilotUserRepository codePilotUserRepository;
 
     @InjectMocks
     private TaskService taskService;
 
     private CodePilotUser user;
+    private CodePilotUser assignee;
+    private Workspace workspace;
     private Project project;
+
+    private final String email = "test@example.com";
+    private final Long workspaceId = 10L;
+    private final Long projectId = 20L;
 
     @BeforeEach
     void setUp() throws Exception {
+
         user = new CodePilotUser(
                 "Test User",
-                "test@example.com",
+                email,
                 "hashed-password",
                 "USER"
         );
 
         setGeneratedId(user, 1L);
 
+        assignee = new CodePilotUser(
+                "Assignee",
+                "assignee@example.com",
+                "hashed-password",
+                "USER"
+        );
+
+        setGeneratedId(assignee, 2L);
+
+        workspace = new Workspace("Test Workspace", user);
+        setGeneratedId(workspace, workspaceId);
+
         project = new Project(
                 "CodePilot API",
                 "Backend development",
-                null
+                workspace
         );
 
-        setGeneratedId(project, 20L);
+        setGeneratedId(project, projectId);
     }
 
     private void setGeneratedId(Object entity, Long id)
             throws Exception {
-        Field idField = entity.getClass().getDeclaredField("id");
-        idField.setAccessible(true);
-        idField.set(entity, id);
+
+        Field field = entity.getClass().getDeclaredField("id");
+        field.setAccessible(true);
+        field.set(entity, id);
     }
 
-    private void authorizeProject(Long projectId, String email) {
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
+    private void authorizeProject() {
 
-        when(projectRepository.findByIdAndWorkspaceUserId(
-                projectId, 1L))
+        when(projectRepository.findById(projectId))
                 .thenReturn(Optional.of(project));
     }
 
+    private Task createTask(
+            String title,
+            TaskStatus status,
+            TaskPriority priority) {
+
+        return new Task(
+                title,
+                "Task description",
+                status,
+                priority,
+                project
+        );
+    }
+
     @Test
-    void createTask_shouldCreateTask_whenProjectIsAuthorized() {
-        String email = "test@example.com";
-        Long projectId = 20L;
+    void createTask_shouldCreateTask_whenManagerIsAuthorized() {
+
+        authorizeProject();
 
         TaskCreateRequest request = new TaskCreateRequest(
                 "Implement login",
@@ -99,8 +128,6 @@ class TaskServiceTest {
                 TaskStatus.IN_PROGRESS,
                 TaskPriority.HIGH
         );
-
-        authorizeProject(projectId, email);
 
         when(taskRepository.save(any(Task.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
@@ -113,12 +140,19 @@ class TaskServiceTest {
         assertEquals(TaskStatus.IN_PROGRESS, response.status());
         assertEquals(TaskPriority.HIGH, response.priority());
 
+        verify(workspaceMemberService)
+                .requireMembership(workspaceId, email);
+
+        verify(workspaceMemberService)
+                .requireManager(workspaceId, email);
+
         verify(taskRepository).save(any(Task.class));
     }
 
     @Test
     void createTask_shouldUseDefaults_whenStatusAndPriorityAreNull() {
-        String email = "test@example.com";
+
+        authorizeProject();
 
         TaskCreateRequest request = new TaskCreateRequest(
                 "Write tests",
@@ -127,80 +161,98 @@ class TaskServiceTest {
                 null
         );
 
-        authorizeProject(20L, email);
-
         when(taskRepository.save(any(Task.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
         TaskResponse response =
-                taskService.createTask(20L, request, email);
+                taskService.createTask(projectId, request, email);
 
         assertEquals(TaskStatus.TODO, response.status());
         assertEquals(TaskPriority.MEDIUM, response.priority());
     }
 
     @Test
-    void createTask_shouldThrowException_whenUserDoesNotExist() {
-        String email = "missing@example.com";
+    void createTask_shouldFail_whenUserIsNotWorkspaceMember() {
+
+        authorizeProject();
+
+        doThrow(new AccessDeniedException("Not a workspace member"))
+                .when(workspaceMemberService)
+                .requireMembership(workspaceId, email);
 
         TaskCreateRequest request = new TaskCreateRequest(
-                "Task", "Description", null, null
+                "Task",
+                "Description",
+                null,
+                null
         );
-
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.empty());
 
         assertThrows(
-                UserNotFoundException.class,
-                () -> taskService.createTask(20L, request, email)
+                AccessDeniedException.class,
+                () -> taskService.createTask(projectId, request, email)
         );
-
-        verify(projectRepository, never())
-                .findByIdAndWorkspaceUserId(anyLong(), anyLong());
 
         verify(taskRepository, never()).save(any(Task.class));
     }
 
     @Test
-    void createTask_shouldThrowException_whenProjectIsNotOwnedByUser() {
-        String email = "test@example.com";
+    void createTask_shouldFail_whenUserIsNotManager() {
+
+        authorizeProject();
+
+        doThrow(new AccessDeniedException("Manager access required"))
+                .when(workspaceMemberService)
+                .requireManager(workspaceId, email);
 
         TaskCreateRequest request = new TaskCreateRequest(
-                "Task", "Description", null, null
+                "Task",
+                "Description",
+                null,
+                null
         );
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
+        assertThrows(
+                AccessDeniedException.class,
+                () -> taskService.createTask(projectId, request, email)
+        );
 
-        when(projectRepository.findByIdAndWorkspaceUserId(20L, 1L))
+        verify(taskRepository, never()).save(any(Task.class));
+    }
+
+    @Test
+    void createTask_shouldThrowException_whenProjectDoesNotExist() {
+
+        when(projectRepository.findById(projectId))
                 .thenReturn(Optional.empty());
+
+        TaskCreateRequest request = new TaskCreateRequest(
+                "Task",
+                "Description",
+                null,
+                null
+        );
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> taskService.createTask(20L, request, email)
+                () -> taskService.createTask(projectId, request, email)
         );
 
         verify(taskRepository, never()).save(any(Task.class));
     }
 
     @Test
-    void getProjectTasks_shouldReturnTasks_whenProjectIsAuthorized() {
-        String email = "test@example.com";
+    void getProjectTasks_shouldReturnTasks_whenMemberIsAuthorized() {
 
-        Task first = new Task(
-                "Task One", "First task",
-                TaskStatus.TODO, TaskPriority.MEDIUM, project
-        );
+        authorizeProject();
 
-        Task second = new Task(
-                "Task Two", "Second task",
-                TaskStatus.COMPLETED, TaskPriority.HIGH, project
-        );
+        Task first = createTask(
+                "Task One", TaskStatus.TODO, TaskPriority.MEDIUM);
 
-        authorizeProject(20L, email);
+        Task second = createTask(
+                "Task Two", TaskStatus.COMPLETED, TaskPriority.HIGH);
 
         when(taskRepository.findByProjectWithFilters(
-                eq(20L),
+                eq(projectId),
                 isNull(),
                 isNull(),
                 any(Pageable.class)
@@ -208,7 +260,14 @@ class TaskServiceTest {
 
         PageResponse<TaskResponse> response =
                 taskService.getProjectTasks(
-                        20L, email, 0, 10, "id", "asc", null, null
+                        projectId,
+                        email,
+                        0,
+                        10,
+                        "id",
+                        "asc",
+                        null,
+                        null
                 );
 
         assertEquals(2, response.getContent().size());
@@ -219,160 +278,332 @@ class TaskServiceTest {
         assertTrue(response.isFirst());
         assertTrue(response.isLast());
 
-        verify(taskRepository).findByProjectWithFilters(
-                eq(20L),
-                isNull(),
-                isNull(),
-                any(Pageable.class)
-        );
+        verify(workspaceMemberService)
+                .requireMembership(workspaceId, email);
     }
 
     @Test
-    void getProjectTasks_shouldThrowException_whenProjectIsNotAuthorized() {
-        String email = "test@example.com";
+    void getProjectTasks_shouldFail_whenUserIsNotMember() {
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
+        authorizeProject();
 
-        when(projectRepository.findByIdAndWorkspaceUserId(20L, 1L))
-                .thenReturn(Optional.empty());
+        doThrow(new AccessDeniedException("Not a workspace member"))
+                .when(workspaceMemberService)
+                .requireMembership(workspaceId, email);
 
         assertThrows(
-                ResourceNotFoundException.class,
+                AccessDeniedException.class,
                 () -> taskService.getProjectTasks(
-                        20L, email, 0, 10, "id", "asc", null, null
+                        projectId, email, 0, 10,
+                        "id", "asc", null, null
                 )
         );
 
         verify(taskRepository, never()).findByProjectWithFilters(
-                anyLong(),
-                any(),
-                any(),
-                any(Pageable.class)
+                anyLong(), any(), any(), any(Pageable.class)
         );
     }
 
     @Test
     void getTask_shouldReturnTask_whenTaskBelongsToProject() {
-        String email = "test@example.com";
 
-        Task task = new Task(
-                "Implement login", "Create login endpoint",
-                TaskStatus.IN_PROGRESS, TaskPriority.HIGH, project
+        authorizeProject();
+
+        Task task = createTask(
+                "Implement login",
+                TaskStatus.IN_PROGRESS,
+                TaskPriority.HIGH
         );
 
-        authorizeProject(20L, email);
-
-        when(taskRepository.findByIdAndProject_Id(30L, 20L))
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
                 .thenReturn(Optional.of(task));
 
         TaskResponse response =
-                taskService.getTask(20L, 30L, email);
+                taskService.getTask(projectId, 30L, email);
 
         assertEquals("Implement login", response.title());
         assertEquals(TaskStatus.IN_PROGRESS, response.status());
     }
 
     @Test
-    void getTask_shouldThrowException_whenTaskIsNotInProject() {
-        String email = "test@example.com";
+    void getTask_shouldThrowException_whenTaskDoesNotExist() {
 
-        authorizeProject(20L, email);
+        authorizeProject();
 
-        when(taskRepository.findByIdAndProject_Id(99L, 20L))
+        when(taskRepository.findByIdAndProject_Id(99L, projectId))
                 .thenReturn(Optional.empty());
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> taskService.getTask(20L, 99L, email)
+                () -> taskService.getTask(projectId, 99L, email)
         );
     }
 
     @Test
-    void updateTask_shouldUpdateTask_whenTaskBelongsToProject() {
-        String email = "test@example.com";
+    void updateTask_shouldUpdateTask_whenManagerIsAuthorized() {
 
-        Task task = new Task(
-                "Old title", "Old description",
-                TaskStatus.TODO, TaskPriority.LOW, project
-        );
+        authorizeProject();
+
+        Task task = createTask(
+                "Old title", TaskStatus.TODO, TaskPriority.LOW);
 
         TaskCreateRequest request = new TaskCreateRequest(
-                "Updated title", "Updated description",
-                TaskStatus.COMPLETED, TaskPriority.HIGH
+                "Updated title",
+                "Updated description",
+                TaskStatus.COMPLETED,
+                TaskPriority.HIGH
         );
 
-        authorizeProject(20L, email);
-
-        when(taskRepository.findByIdAndProject_Id(30L, 20L))
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
                 .thenReturn(Optional.of(task));
 
         when(taskRepository.save(task)).thenReturn(task);
 
         TaskResponse response =
-                taskService.updateTask(20L, 30L, request, email);
+                taskService.updateTask(projectId, 30L, request, email);
 
         assertEquals("Updated title", response.title());
         assertEquals("Updated description", response.description());
         assertEquals(TaskStatus.TODO, response.status());
         assertEquals(TaskPriority.HIGH, response.priority());
 
+        verify(workspaceMemberService)
+                .requireManager(workspaceId, email);
+
         verify(taskRepository).save(task);
     }
 
     @Test
-    void updateTask_shouldThrowException_whenTaskIsNotInProject() {
-        String email = "test@example.com";
+    void updateTask_shouldFail_whenUserIsNotManager() {
+
+        authorizeProject();
+
+        doThrow(new AccessDeniedException("Manager access required"))
+                .when(workspaceMemberService)
+                .requireManager(workspaceId, email);
 
         TaskCreateRequest request = new TaskCreateRequest(
-                "Updated title", "Updated description",
-                null, TaskPriority.HIGH
+                "Updated title",
+                "Updated description",
+                null,
+                TaskPriority.HIGH
         );
 
-        authorizeProject(20L, email);
-
-        when(taskRepository.findByIdAndProject_Id(99L, 20L))
-                .thenReturn(Optional.empty());
-
         assertThrows(
-                ResourceNotFoundException.class,
-                () -> taskService.updateTask(20L, 99L, request, email)
+                AccessDeniedException.class,
+                () -> taskService.updateTask(
+                        projectId, 30L, request, email)
         );
 
         verify(taskRepository, never()).save(any(Task.class));
     }
 
     @Test
-    void deleteTask_shouldDeleteTask_whenTaskBelongsToProject() {
-        String email = "test@example.com";
+    void assignTask_shouldAssignWorkspaceMember() {
 
-        Task task = new Task(
-                "Task to delete", "Delete this task",
-                TaskStatus.TODO, TaskPriority.MEDIUM, project
-        );
+        authorizeProject();
 
-        authorizeProject(20L, email);
+        Task task = createTask(
+                "Assign task", TaskStatus.TODO, TaskPriority.MEDIUM);
 
-        when(taskRepository.findByIdAndProject_Id(30L, 20L))
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
                 .thenReturn(Optional.of(task));
 
-        taskService.deleteTask(20L, 30L, email);
+        when(codePilotUserRepository.findById(2L))
+                .thenReturn(Optional.of(assignee));
+
+        when(taskRepository.save(task)).thenReturn(task);
+
+        TaskResponse response =
+                taskService.assignTask(projectId, 30L, 2L, email);
+
+        assertNotNull(response);
+        assertEquals(assignee, task.getAssignee());
+
+        verify(workspaceMemberService)
+                .requireManager(workspaceId, email);
+
+        verify(workspaceMemberService)
+                .requireMembership(workspaceId, assignee.getEmail());
+    }
+
+    @Test
+    void assignTask_shouldClearAssignment_whenAssigneeIdIsNull() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Remove assignment", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        task.setAssignee(assignee);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        when(taskRepository.save(task)).thenReturn(task);
+
+        taskService.assignTask(projectId, 30L, null, email);
+
+        assertNull(task.getAssignee());
+        verify(taskRepository).save(task);
+    }
+
+    @Test
+    void assignTask_shouldThrowException_whenAssigneeDoesNotExist() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Assign task", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        when(codePilotUserRepository.findById(99L))
+                .thenReturn(Optional.empty());
+
+        assertThrows(
+                UserNotFoundException.class,
+                () -> taskService.assignTask(projectId, 30L, 99L, email)
+        );
+
+        verify(taskRepository, never()).save(any(Task.class));
+    }
+
+    @Test
+    void updateTaskDueDate_shouldUpdateDeadline() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Deadline task", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        LocalDate dueDate = LocalDate.of(2027, 1, 15);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        when(taskRepository.save(task)).thenReturn(task);
+
+        taskService.updateTaskDueDate(
+                projectId, 30L, dueDate, email);
+
+        assertEquals(dueDate, task.getDueDate());
+
+        verify(workspaceMemberService)
+                .requireManager(workspaceId, email);
+    }
+
+    @Test
+    void updateTaskDueDate_shouldClearDeadline_whenDateIsNull() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Deadline task", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        task.setDueDate(LocalDate.of(2027, 1, 15));
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        when(taskRepository.save(task)).thenReturn(task);
+
+        taskService.updateTaskDueDate(projectId, 30L, null, email);
+
+        assertNull(task.getDueDate());
+    }
+
+    @Test
+    void updateTaskStatus_shouldMoveTodoToInProgress() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Status task", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        when(taskRepository.save(task)).thenReturn(task);
+
+        TaskResponse response = taskService.updateTaskStatus(
+                projectId, 30L, TaskStatus.IN_PROGRESS, email);
+
+        assertEquals(TaskStatus.IN_PROGRESS, response.status());
+        verify(taskRepository).save(task);
+    }
+
+    @Test
+    void updateTaskStatus_shouldRejectInvalidTransition() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Status task", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> taskService.updateTaskStatus(
+                        projectId, 30L, TaskStatus.COMPLETED, email)
+        );
+
+        verify(taskRepository, never()).save(any(Task.class));
+    }
+
+    @Test
+    void updateTaskStatus_shouldRejectNullStatus() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Status task", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> taskService.updateTaskStatus(
+                        projectId, 30L, null, email)
+        );
+
+        verify(taskRepository, never()).save(any(Task.class));
+    }
+
+    @Test
+    void deleteTask_shouldDeleteTask_whenManagerIsAuthorized() {
+
+        authorizeProject();
+
+        Task task = createTask(
+                "Task to delete", TaskStatus.TODO, TaskPriority.MEDIUM);
+
+        when(taskRepository.findByIdAndProject_Id(30L, projectId))
+                .thenReturn(Optional.of(task));
+
+        taskService.deleteTask(projectId, 30L, email);
+
+        verify(workspaceMemberService)
+                .requireManager(workspaceId, email);
 
         verify(taskRepository).delete(task);
     }
 
     @Test
-    void deleteTask_shouldThrowException_whenTaskIsNotInProject() {
-        String email = "test@example.com";
+    void deleteTask_shouldThrowException_whenTaskDoesNotExist() {
 
-        authorizeProject(20L, email);
+        authorizeProject();
 
-        when(taskRepository.findByIdAndProject_Id(99L, 20L))
+        when(taskRepository.findByIdAndProject_Id(99L, projectId))
                 .thenReturn(Optional.empty());
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> taskService.deleteTask(20L, 99L, email)
+                () -> taskService.deleteTask(projectId, 99L, email)
         );
 
         verify(taskRepository, never()).delete(any(Task.class));

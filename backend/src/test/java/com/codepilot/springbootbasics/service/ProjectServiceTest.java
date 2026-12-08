@@ -4,21 +4,20 @@ package com.codepilot.springbootbasics.service;
 import com.codepilot.springbootbasics.dto.PageResponse;
 import com.codepilot.springbootbasics.dto.ProjectCreateRequest;
 import com.codepilot.springbootbasics.dto.ProjectResponse;
-import com.codepilot.springbootbasics.entity.CodePilotUser;
 import com.codepilot.springbootbasics.entity.Project;
 import com.codepilot.springbootbasics.entity.Workspace;
 import com.codepilot.springbootbasics.exception.ResourceNotFoundException;
-import com.codepilot.springbootbasics.exception.UserNotFoundException;
-import com.codepilot.springbootbasics.repository.CodePilotUserRepository;
 import com.codepilot.springbootbasics.repository.ProjectRepository;
 import com.codepilot.springbootbasics.repository.WorkspaceRepository;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 
@@ -27,9 +26,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -42,27 +39,21 @@ class ProjectServiceTest {
     private WorkspaceRepository workspaceRepository;
 
     @Mock
-    private CodePilotUserRepository codePilotUserRepository;
+    private WorkspaceMemberService workspaceMemberService;
 
     @InjectMocks
     private ProjectService projectService;
 
-    private CodePilotUser user;
     private Workspace workspace;
 
     @BeforeEach
     void setUp() throws Exception {
 
-        user = new CodePilotUser(
-                "Test User",
-                "test@example.com",
-                "hashed-password",
-                "USER"
+        workspace = new Workspace(
+                "My Workspace",
+                null
         );
 
-        setGeneratedId(user, 1L);
-
-        workspace = new Workspace("My Workspace", user);
         setGeneratedId(workspace, 10L);
     }
 
@@ -75,7 +66,7 @@ class ProjectServiceTest {
     }
 
     @Test
-    void createProject_shouldCreateProject_whenWorkspaceBelongsToUser() {
+    void createProject_shouldCreateProject_whenUserIsManager() {
 
         String email = "test@example.com";
         Long workspaceId = 10L;
@@ -85,20 +76,15 @@ class ProjectServiceTest {
                 "Backend development"
         );
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
-
-        when(workspaceRepository.findByIdAndUserId(workspaceId, 1L))
+        when(workspaceRepository.findById(workspaceId))
                 .thenReturn(Optional.of(workspace));
 
-        Project savedProject = new Project(
-                request.name(),
-                request.description(),
-                workspace
-        );
+        doReturn(mock(com.codepilot.springbootbasics.entity.WorkspaceMember.class))
+                .when(workspaceMemberService)
+                .requireManager(workspaceId, email);
 
         when(projectRepository.save(any(Project.class)))
-                .thenReturn(savedProject);
+                .thenAnswer(invocation -> invocation.getArgument(0));
 
         ProjectResponse response = projectService.createProject(
                 workspaceId,
@@ -110,40 +96,14 @@ class ProjectServiceTest {
         assertEquals("CodePilot API", response.name());
         assertEquals("Backend development", response.description());
 
-        verify(workspaceRepository)
-                .findByIdAndUserId(workspaceId, 1L);
-
+        verify(workspaceRepository).findById(workspaceId);
+        verify(workspaceMemberService).requireManager(workspaceId, email);
         verify(projectRepository).save(any(Project.class));
     }
 
     @Test
-    void createProject_shouldThrowException_whenUserDoesNotExist() {
+    void createProject_shouldThrowException_whenWorkspaceDoesNotExist() {
 
-        String email = "missing@example.com";
-
-        ProjectCreateRequest request = new ProjectCreateRequest(
-                "CodePilot API",
-                "Backend development"
-        );
-
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.empty());
-
-        assertThrows(
-                UserNotFoundException.class,
-                () -> projectService.createProject(10L, request, email)
-        );
-
-        verify(workspaceRepository, never())
-                .findByIdAndUserId(anyLong(), anyLong());
-
-        verify(projectRepository, never()).save(any(Project.class));
-    }
-
-    @Test
-    void createProject_shouldThrowException_whenWorkspaceIsNotOwnedByUser() {
-
-        String email = "test@example.com";
         Long workspaceId = 99L;
 
         ProjectCreateRequest request = new ProjectCreateRequest(
@@ -151,24 +111,27 @@ class ProjectServiceTest {
                 "Backend development"
         );
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
-
-        when(workspaceRepository.findByIdAndUserId(workspaceId, 1L))
+        when(workspaceRepository.findById(workspaceId))
                 .thenReturn(Optional.empty());
 
         assertThrows(
                 ResourceNotFoundException.class,
                 () -> projectService.createProject(
-                        workspaceId, request, email
+                        workspaceId,
+                        request,
+                        "test@example.com"
                 )
         );
 
-        verify(projectRepository, never()).save(any(Project.class));
+        verify(workspaceMemberService, never())
+                .requireManager(anyLong(), anyString());
+
+        verify(projectRepository, never())
+                .save(any(Project.class));
     }
 
     @Test
-    void getWorkspaceProjects_shouldReturnProjects_whenWorkspaceBelongsToUser() {
+    void getWorkspaceProjects_shouldReturnProjects_whenUserIsMember() {
 
         String email = "test@example.com";
 
@@ -184,11 +147,12 @@ class ProjectServiceTest {
                 workspace
         );
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
-
-        when(workspaceRepository.findByIdAndUserId(10L, 1L))
+        when(workspaceRepository.findById(10L))
                 .thenReturn(Optional.of(workspace));
+
+        doReturn(mock(com.codepilot.springbootbasics.entity.WorkspaceMember.class))
+                .when(workspaceMemberService)
+                .requireMembership(10L, email);
 
         when(projectRepository.findByWorkspaceId(
                 eq(10L),
@@ -214,6 +178,9 @@ class ProjectServiceTest {
         assertTrue(response.isFirst());
         assertTrue(response.isLast());
 
+        verify(workspaceMemberService)
+                .requireMembership(10L, email);
+
         verify(projectRepository).findByWorkspaceId(
                 eq(10L),
                 any(Pageable.class)
@@ -221,27 +188,25 @@ class ProjectServiceTest {
     }
 
     @Test
-    void getWorkspaceProjects_shouldThrowException_whenWorkspaceNotOwned() {
+    void getWorkspaceProjects_shouldThrowException_whenWorkspaceDoesNotExist() {
 
-        String email = "test@example.com";
-
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
-
-        when(workspaceRepository.findByIdAndUserId(99L, 1L))
+        when(workspaceRepository.findById(99L))
                 .thenReturn(Optional.empty());
 
         assertThrows(
                 ResourceNotFoundException.class,
                 () -> projectService.getWorkspaceProjects(
                         99L,
-                        email,
+                        "test@example.com",
                         0,
                         10,
                         "id",
                         "asc"
                 )
         );
+
+        verify(workspaceMemberService, never())
+                .requireMembership(anyLong(), anyString());
 
         verify(projectRepository, never()).findByWorkspaceId(
                 anyLong(),
@@ -250,7 +215,7 @@ class ProjectServiceTest {
     }
 
     @Test
-    void getProject_shouldReturnProject_whenOwnedByUser() {
+    void getProject_shouldReturnProject_whenUserIsMember() {
 
         String email = "test@example.com";
         Long projectId = 20L;
@@ -261,54 +226,42 @@ class ProjectServiceTest {
                 workspace
         );
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
-
-        when(projectRepository.findByIdAndWorkspaceUserId(projectId, 1L))
+        when(projectRepository.findById(projectId))
                 .thenReturn(Optional.of(project));
+
+        doReturn(mock(com.codepilot.springbootbasics.entity.WorkspaceMember.class))
+                .when(workspaceMemberService)
+                .requireMembership(10L, email);
 
         ProjectResponse response =
                 projectService.getProject(projectId, email);
 
         assertNotNull(response);
         assertEquals("CodePilot API", response.name());
+        assertEquals("Backend development", response.description());
 
-        verify(projectRepository)
-                .findByIdAndWorkspaceUserId(projectId, 1L);
+        verify(projectRepository).findById(projectId);
+        verify(workspaceMemberService)
+                .requireMembership(10L, email);
     }
 
     @Test
-    void getProject_shouldThrowException_whenProjectNotFoundOrNotOwned() {
+    void getProject_shouldThrowException_whenProjectDoesNotExist() {
 
-        String email = "test@example.com";
         Long projectId = 99L;
 
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.of(user));
-
-        when(projectRepository.findByIdAndWorkspaceUserId(projectId, 1L))
+        when(projectRepository.findById(projectId))
                 .thenReturn(Optional.empty());
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> projectService.getProject(projectId, email)
-        );
-    }
-
-    @Test
-    void getProject_shouldThrowException_whenUserDoesNotExist() {
-
-        String email = "missing@example.com";
-
-        when(codePilotUserRepository.findByEmail(email))
-                .thenReturn(Optional.empty());
-
-        assertThrows(
-                UserNotFoundException.class,
-                () -> projectService.getProject(20L, email)
+                () -> projectService.getProject(
+                        projectId,
+                        "test@example.com"
+                )
         );
 
-        verify(projectRepository, never())
-                .findByIdAndWorkspaceUserId(anyLong(), anyLong());
+        verify(workspaceMemberService, never())
+                .requireMembership(anyLong(), anyString());
     }
 }
